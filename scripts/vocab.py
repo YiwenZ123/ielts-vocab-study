@@ -17,6 +17,7 @@ Subcommands:
 import argparse
 import csv
 import json
+import re
 import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
@@ -261,6 +262,71 @@ def _pct(value) -> str:
     return f"{value:.1%}"
 
 
+# ECDICT-style leading POS markers we strip for display only (the seed CSV is
+# preserved verbatim for provenance). Examples: "a. 廉价的" -> "廉价的".
+_POS_PREFIX_RE = re.compile(
+    r"^\s*(?:a|n|v|vt|vi|ad|adv|adj|prep|conj|art|pron|int|num|abbr|aux)\.\s*",
+    re.IGNORECASE,
+)
+
+
+def _clean_zh(text: str | None) -> str:
+    """Strip stray ECDICT POS prefixes and dedupe semicolon-separated segments."""
+    if not text:
+        return ""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in text.split(";"):
+        segment = raw.strip()
+        if not segment:
+            continue
+        prev = None
+        while prev != segment:
+            prev = segment
+            segment = _POS_PREFIX_RE.sub("", segment)
+        segment = segment.strip(" ,，")
+        if not segment or segment in seen:
+            continue
+        seen.add(segment)
+        cleaned.append(segment)
+    return "; ".join(cleaned)
+
+
+def _format_phonetic(raw: str | None) -> str:
+    """Wrap an ECDICT phonetic string with /.../ delimiters for display."""
+    if raw is None:
+        return "N/A"
+    s = raw.strip()
+    if not s:
+        return "N/A"
+    if s[0] in "/[" and s[-1] in "/]" and len(s) >= 2:
+        s = s[1:-1].strip()
+    if not s:
+        return "N/A"
+    return f"/{s}/"
+
+
+def _difficulty_stars(level) -> str:
+    """Render an integer difficulty 1-5 as a star bar; otherwise pass through."""
+    if level is None or level == "":
+        return "N/A"
+    try:
+        n = int(level)
+    except (TypeError, ValueError):
+        return str(level)
+    n = max(0, min(5, n))
+    return f"{'★' * n}{'☆' * (5 - n)}  ({n}/5)"
+
+
+def _truncate(text: str | None, limit: int = 80) -> str:
+    if not text:
+        return ""
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)].rstrip() + "…"
+
+
 def _status_count(by_status: dict, *statuses: str) -> int:
     return sum(by_status.get(status, 0) for status in statuses)
 
@@ -286,7 +352,14 @@ def _vocab_map(by_status: dict, total_words: int, width: int = 20, cells: int = 
         if status == VOCAB_GLYPH_ORDER[-1]:
             count = remaining
         else:
-            count = round((by_status.get(status, 0) / total_words) * cells) if total_words else 0
+            raw = by_status.get(status, 0)
+            if total_words and raw:
+                # Give every non-zero status at least one visible cell so
+                # newly mastered/reviewing words never silently disappear
+                # from the map.
+                count = max(1, round(raw / total_words * cells))
+            else:
+                count = 0
             count = max(0, min(remaining, count))
         counts[status] = count
         remaining -= count
@@ -335,6 +408,12 @@ def _schedule_after_result(
     previous_ease: float,
     new_review_count: int,
 ) -> tuple[int, float]:
+    """Return (interval_days, ease_factor) for the next review.
+
+    Convention: interval_days == 0 means "due immediately" -- the word will
+    resurface in the very next ``select --mode review`` call, so a forgotten
+    word can be retested the same session without waiting until tomorrow.
+    """
     ease = previous_ease or DEFAULT_EASE_FACTOR
     previous_interval = max(previous_interval or 0, 0)
 
@@ -343,7 +422,8 @@ def _schedule_after_result(
             return 1, ease
         if result == "partial":
             return 1, max(MIN_EASE_FACTOR, ease - 0.05)
-        return 1, max(MIN_EASE_FACTOR, ease - 0.2)
+        # Forgot during learn: drop straight into the review queue today.
+        return 0, max(MIN_EASE_FACTOR, ease - 0.2)
 
     if result == "remembered":
         ease += 0.1
@@ -358,7 +438,8 @@ def _schedule_after_result(
     if result == "partial":
         return 1, max(MIN_EASE_FACTOR, ease - 0.05)
 
-    return 1, max(MIN_EASE_FACTOR, ease - 0.2)
+    # Forgot during review: reset interval so the word is due immediately.
+    return 0, max(MIN_EASE_FACTOR, ease - 0.2)
 
 
 def _merge_renamed_words(cur: sqlite3.Cursor) -> None:
@@ -488,6 +569,19 @@ def _ensure_initialized(conn: sqlite3.Connection) -> None:
     total = cur.execute("SELECT COUNT(*) FROM words").fetchone()[0]
     if total == 0:
         _import_seed(conn)
+        return
+    # Defensive backfill: older databases may have words rows without a
+    # matching progress row (e.g. lingering state from a prior migration
+    # bug). Without this, those words can never be selected, reviewed,
+    # exported, or shown in the wrong-words notebook.
+    cur.execute(
+        """INSERT INTO progress (word, status)
+           SELECT w.word, 'new' FROM words w
+           LEFT JOIN progress p ON w.word = p.word
+           WHERE p.word IS NULL"""
+    )
+    if cur.rowcount:
+        conn.commit()
 
 
 def cmd_init(args):
@@ -566,6 +660,36 @@ def _select_result_payload(mode: str, words: list, **extra) -> dict:
     }
 
 
+def _decorate_days_overdue(words: list[dict], now_dt: datetime) -> None:
+    """Attach a non-negative ``days_overdue`` field to each review word.
+
+    Words without a scheduled ``next_review_at`` (e.g. freshly initialized)
+    get 0. Future-dated words also get 0 so the UI can safely format them.
+    """
+    for w in words:
+        nra = w.get("next_review_at")
+        if not nra:
+            w["days_overdue"] = 0
+            continue
+        try:
+            dt = datetime.fromisoformat(nra)
+        except ValueError:
+            w["days_overdue"] = 0
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=BEIJING_TZ)
+        diff = now_dt - dt
+        w["days_overdue"] = max(0, diff.days)
+
+
+def _format_overdue(days: int) -> str:
+    if days is None or days <= 0:
+        return "due today"
+    if days == 1:
+        return "1 day overdue"
+    return f"{days} days overdue"
+
+
 def _output_select(result, words, mode, fmt):
     if fmt == "json":
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -583,9 +707,11 @@ def _output_select(result, words, mode, fmt):
     lines = _report_header("IELTS Word Selection", subtitle)
     lines += _section("Words")
     for i, w in enumerate(words, 1):
-        lines.append(
-            f"  {i}. {w['word']} ({w.get('pos', '')}) [{w.get('phonetic', '')}]"
-        )
+        phonetic = _format_phonetic(w.get("phonetic"))
+        base = f"  {i}. {w['word']} ({w.get('pos', '')}) [{phonetic}]"
+        if mode == "review":
+            base += f"  ({_format_overdue(w.get('days_overdue', 0))})"
+        lines.append(base)
     print("\n".join(lines))
 
 
@@ -632,6 +758,8 @@ def cmd_select(args):
 
         if total_in_session > 0 and rows:
             words = [dict(r) for r in rows]
+            if mode == "review":
+                _decorate_days_overdue(words, _now_dt())
             conn.close()
             result = _select_result_payload(
                 mode,
@@ -651,6 +779,8 @@ def cmd_select(args):
 
     rows = _select_word_rows(cur, mode, limit)
     words = [dict(r) for r in rows]
+    if mode == "review":
+        _decorate_days_overdue(words, _now_dt())
 
     if not words:
         conn.commit()
@@ -802,15 +932,21 @@ def cmd_record(args):
     if args.format == "json":
         print(json.dumps(out, ensure_ascii=False, indent=2))
     else:
-        p = prog
+        p = dict(prog) if prog else {}
         next_rev = _local_date(p["next_review_at"]) if p.get("next_review_at") else "N/A"
         lines = _report_header(TITLE_RECORD, f"Date: {_today()}")
         lines += _section("Result")
         lines.append(_metric("Word", word))
         lines.append(_metric("Mode", mode))
         lines.append(_metric("Result", result))
-        lines.append(_metric("Reviews", p["review_count"]))
-        lines.append(_metric("Correct/Wrong", f"{p['correct_count']} / {p['wrong_count']}"))
+        lines.append(_metric("Reviews", p.get("review_count", 0)))
+        lines.append(
+            _metric(
+                "Correct/Wrong",
+                f"{p.get('correct_count', 0)} / {p.get('wrong_count', 0)}",
+            )
+        )
+        lines.append(_metric("Status", p.get("status", "N/A")))
         lines.append(_metric("Next Review", next_rev))
         print("\n".join(lines))
 
@@ -880,9 +1016,20 @@ def cmd_stats(args):
             (_now_iso(),),
         ).fetchone()[0]
 
+        by_status = {r["status"]: r["cnt"] for r in status_counts}
+        learned_count = (
+            by_status.get("learning", 0)
+            + by_status.get("reviewing", 0)
+            + by_status.get("mastered", 0)
+        )
+        mastered_count = by_status.get("mastered", 0)
         out = {
             "total_words": total,
-            "by_status": {r["status"]: r["cnt"] for r in status_counts},
+            "by_status": by_status,
+            "learned_words": learned_count,
+            "mastered_words": mastered_count,
+            "learned_pct": round(learned_count / total, 4) if total else 0.0,
+            "mastered_pct": round(mastered_count / total, 4) if total else 0.0,
             "total_review_sessions": total_reviews,
             "review_results": {r["result"]: r["cnt"] for r in review_dist},
             "reviewed_words": agg["reviewed_words"],
@@ -906,9 +1053,10 @@ def cmd_stats(args):
             )
             lines += _section("Definitions")
             lines.append(_metric("English", w.get("definition_en") or "N/A"))
-            lines.append(_metric("Chinese", w.get("definition_zh") or "N/A"))
-            lines.append(_metric("Phonetic", w.get("phonetic") or "N/A"))
+            lines.append(_metric("Chinese", _clean_zh(w.get("definition_zh")) or "N/A"))
+            lines.append(_metric("Phonetic", _format_phonetic(w.get("phonetic"))))
             lines.append(_metric("Theme", w.get("theme") or "N/A"))
+            lines.append(_metric("Difficulty", _difficulty_stars(w.get("difficulty"))))
             lines.append(_metric("Example", w.get("example_en") or "N/A"))
             lines += _section("Study Status")
             lines.append(_metric("Status", w["status"]))
@@ -965,6 +1113,7 @@ def cmd_daily(args):
     _ensure_initialized(conn)
     cur = conn.cursor()
     today = _today()
+    today_date = datetime.strptime(today, "%Y-%m-%d").date()
 
     sessions = cur.execute(
         """SELECT s.id, s.mode, s.target_count, s.status, s.created_at, s.completed_at,
@@ -976,33 +1125,54 @@ def cmd_daily(args):
         (today,),
     ).fetchall()
 
-    review_rows = cur.execute(
-        "SELECT mode, result, reviewed_at FROM reviews ORDER BY reviewed_at DESC"
-    ).fetchall()
-    today_reviews = [dict(r) for r in review_rows if _local_date(r["reviewed_at"]) == today]
-
-    learned = sum(1 for r in today_reviews if r["mode"] == "learn")
-    reviewed = sum(1 for r in today_reviews if r["mode"] == "review")
-    remembered = sum(1 for r in today_reviews if r["result"] == "remembered")
-    partial = sum(1 for r in today_reviews if r["result"] == "partial")
-    forgot = sum(1 for r in today_reviews if r["result"] == "forgot")
+    # Aggregate today's results directly in SQL (Beijing date prefix).
+    today_agg = cur.execute(
+        """SELECT
+             COALESCE(SUM(CASE WHEN mode = 'learn' THEN 1 ELSE 0 END), 0)        AS learned,
+             COALESCE(SUM(CASE WHEN mode = 'review' THEN 1 ELSE 0 END), 0)       AS reviewed,
+             COALESCE(SUM(CASE WHEN result = 'remembered' THEN 1 ELSE 0 END), 0) AS remembered,
+             COALESCE(SUM(CASE WHEN result = 'partial' THEN 1 ELSE 0 END), 0)    AS partial,
+             COALESCE(SUM(CASE WHEN result = 'forgot' THEN 1 ELSE 0 END), 0)     AS forgot
+           FROM reviews
+           WHERE substr(reviewed_at, 1, 10) = ?""",
+        (today,),
+    ).fetchone()
+    learned = today_agg["learned"]
+    reviewed = today_agg["reviewed"]
+    remembered = today_agg["remembered"]
+    partial = today_agg["partial"]
+    forgot = today_agg["forgot"]
     total = remembered + partial + forgot
     accuracy = remembered / total if total else 0.0
 
-    active_dates = {_local_date(r["reviewed_at"]) for r in review_rows}
+    # Streak: walk back over distinct active days fetched from SQL.
+    active_dates = {
+        row["d"]
+        for row in cur.execute(
+            "SELECT DISTINCT substr(reviewed_at, 1, 10) AS d FROM reviews"
+        ).fetchall()
+    }
     streak = 0
-    check_date = datetime.strptime(today, "%Y-%m-%d").date()
+    check_date = today_date
     while check_date.isoformat() in active_dates:
         streak += 1
         check_date -= timedelta(days=1)
-    trend_dates = [
-        (datetime.strptime(today, "%Y-%m-%d").date() - timedelta(days=offset)).isoformat()
-        for offset in range(6, -1, -1)
-    ]
-    trend_values = [
-        sum(1 for r in review_rows if _local_date(r["reviewed_at"]) == day)
-        for day in trend_dates
-    ]
+
+    # 7-day trend, queried once with GROUP BY for the window only.
+    trend_date_objs = [today_date - timedelta(days=offset) for offset in range(6, -1, -1)]
+    trend_dates = [d.isoformat() for d in trend_date_objs]
+    trend_counts = {
+        row["d"]: row["c"]
+        for row in cur.execute(
+            """SELECT substr(reviewed_at, 1, 10) AS d, COUNT(*) AS c
+               FROM reviews
+               WHERE substr(reviewed_at, 1, 10) >= ?
+               GROUP BY substr(reviewed_at, 1, 10)""",
+            (trend_dates[0],),
+        ).fetchall()
+    }
+    trend_values = [trend_counts.get(d, 0) for d in trend_dates]
+    trend_day_labels = [d.strftime("%a") for d in trend_date_objs]
 
     conn.close()
 
@@ -1026,13 +1196,18 @@ def cmd_daily(args):
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return
 
+    def _cells(items, w: int = 4) -> str:
+        return "".join(f"{str(x):>{w}}" for x in items)
+
     lines = _report_header(TITLE_DAILY, f"Date: {today}")
     lines += _section("Key Metrics")
     lines.append(_metric("Words Learned", learned))
     lines.append(_metric("Words Reviewed", reviewed))
     lines.append(_metric("Accuracy", _pct(accuracy if total else None)))
     lines.append(_metric("Streak", f"{streak} days" if streak else "Not started"))
-    lines.append(_metric("7-Day Trend", f"{_sparkline(trend_values)}  {' '.join(str(v) for v in trend_values)}"))
+    lines.append(_metric("7-Day Trend", _cells(trend_day_labels)))
+    lines.append(_metric("", _cells(list(_sparkline(trend_values)))))
+    lines.append(_metric("", _cells(trend_values)))
     lines += _section("Today's Results")
     lines.extend(_result_visual(remembered, partial, forgot))
     lines += _section("Today's Sessions")
@@ -1130,15 +1305,22 @@ def cmd_wrong(args):
             max_wrong = max((w["wrong_count"] for w in words), default=0)
             for i, w in enumerate(words, offset + 1):
                 acc_str = _pct(w.get("accuracy_rate"))
-                strength_bar = _distribution_bar(
-                    "strength", w["wrong_count"], max_wrong
-                ).split("]")[0] + "]"
+                strength_bar = (
+                    _progress_bar(w["wrong_count"], max_wrong).split("]")[0] + "]"
+                )
+                zh = _clean_zh(w.get("definition_zh")) or "N/A"
+                en = _truncate(w.get("definition_en"), limit=84) or "N/A"
                 lines.append(
-                    f"  {i}. {w['word']} ({w.get('pos','')}) | "
-                    f"Wrong {w['wrong_count']} times | Accuracy {acc_str}"
+                    f"  {i}. {w['word']} ({w.get('pos','')}) "
+                    f"[{_format_phonetic(w.get('phonetic'))}]"
+                )
+                lines.append(
+                    f"     Wrong {w['wrong_count']} times | "
+                    f"Accuracy {acc_str} | Status {w.get('status','-')}"
                 )
                 lines.append(f"     Forget Strength {strength_bar}")
-                lines.append(f"     Chinese: {w.get('definition_zh', '') or 'N/A'}")
+                lines.append(f"     EN: {en}")
+                lines.append(f"     ZH: {zh}")
                 if args.detail and w.get("recent_wrong_reviews"):
                     last = w["recent_wrong_reviews"][0]["reviewed_at"]
                     lines.append(f"     Last Forgotten: {_local_date(last)}")

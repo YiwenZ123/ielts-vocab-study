@@ -47,6 +47,8 @@ Returns up to 10 new words. `--limit` must be 1-100. If an unfinished learn sess
 ```
 Returns due words from `learning`, `reviewing`, and due `mastered` words. Selection uses a lightweight spaced-repetition schedule (`next_review_at`, `interval_days`, `ease_factor`). If an unfinished review session exists today, the command resumes it.
 
+Each returned word includes `days_overdue` (integer ≥ 0; 0 = "due today" or freshly scheduled). In text mode each entry is suffixed with `(due today)` or `(N days overdue)` so the agent can prioritize the most stale words first.
+
 ### Record A Result
 ```bash
 ... vocab.py record --word <WORD> --mode learn --result remembered|partial|forgot
@@ -65,7 +67,7 @@ Word lookup is case-insensitive and trims extra whitespace. Recording marks the 
 ... vocab.py stats --word <WORD>
 ```
 
-Overall stats include total words, status counts, reviewed words, due review count, average accuracy, most recent review, and review result distribution. Per-word stats include definition, Chinese translation, phonetic, status, accuracy, schedule fields, and recent reviews.
+Overall stats include total words, status counts, `learned_words` / `mastered_words` with matching `learned_pct` / `mastered_pct` ratios, due review count, average accuracy, most recent review, and review result distribution. Per-word stats include definition, Chinese translation, phonetic, difficulty (1–5), status, accuracy, schedule fields, and recent reviews.
 
 ### Daily Summary
 ```bash
@@ -192,6 +194,7 @@ Please choose a number, or tell me what you'd like to do!
 - A word becomes `mastered` after 5+ review attempts and at least 80% decisive accuracy.
 - `accuracy_rate = correct_count / (correct_count + wrong_count)` and excludes `partial`.
 - `mastered` words remain eligible when their `next_review_at` is due.
+- A `forgot` result (in either `learn` or `review` mode) sets `interval_days = 0`, so the word becomes due immediately and reappears in the very next `select --mode review` batch instead of waiting until tomorrow.
 - If all words are learned, congratulate the user and suggest review.
 - The CLI uses only the Python standard library.
 

@@ -237,6 +237,237 @@ class SeedDataQualityTests(unittest.TestCase):
         self.assertIn("follow-through", words)
         self.assertEqual([], [row["word"] for row in rows if not row["definition_zh"].strip()])
 
+    def test_seed_definition_zh_has_no_residual_pos_prefixes(self):
+        # After the one-time cleanup, no segment should start with an ECDICT
+        # part-of-speech abbreviation followed by a dot+space.
+        import re as _re
+        pat = _re.compile(
+            r"(^|;)\s*(?:a|n|v|vt|vi|ad|adv|adj|prep|conj|art|pron|int|num|abbr|aux)\.\s",
+            _re.IGNORECASE,
+        )
+        with SEED.open("r", encoding="utf-8", newline="") as f:
+            offenders = [
+                row["word"] for row in csv.DictReader(f) if pat.search(row["definition_zh"])
+            ]
+        self.assertEqual([], offenders)
+
+
+class RegressionTests(unittest.TestCase):
+    """Targeted regressions for previously broken or ugly behavior."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "study.sqlite"
+        run_cli(self.db, "init")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _record_text(self, word, mode, result):
+        return run_cli(
+            self.db, "--format", "text",
+            "record", "--word", word, "--mode", mode, "--result", result,
+        )
+
+    def test_record_text_format_does_not_crash(self):
+        # Previously crashed with AttributeError because sqlite3.Row has no .get().
+        result = self._record_text("deficit", "learn", "remembered")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("IELTS Record Result", result.stdout)
+        self.assertIn("Next Review", result.stdout)
+        self.assertIn("Status", result.stdout)
+
+    def test_ensure_initialized_backfills_missing_progress_rows(self):
+        # Simulate a corrupted older DB where some words lost their progress row.
+        conn = sqlite3.connect(self.db)
+        try:
+            conn.execute("DELETE FROM progress WHERE word IN ('budget', 'circulate', 'commit')")
+            conn.commit()
+            self.assertEqual(
+                3,
+                conn.execute(
+                    "SELECT COUNT(*) FROM words w "
+                    "LEFT JOIN progress p ON w.word=p.word WHERE p.word IS NULL"
+                ).fetchone()[0],
+            )
+        finally:
+            conn.close()
+
+        # Any normal command (not just init) should backfill defensively.
+        run_cli(self.db, "stats")
+
+        conn = sqlite3.connect(self.db)
+        try:
+            orphans = conn.execute(
+                "SELECT COUNT(*) FROM words w "
+                "LEFT JOIN progress p ON w.word=p.word WHERE p.word IS NULL"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(0, orphans)
+
+    def test_export_covers_every_word_after_backfill(self):
+        conn = sqlite3.connect(self.db)
+        try:
+            conn.execute("DELETE FROM progress WHERE word IN ('budget','circulate','commit')")
+            conn.commit()
+        finally:
+            conn.close()
+
+        out_path = Path(self.tmp.name) / "report.csv"
+        data = json.loads(
+            run_cli(self.db, "export", "--path", str(out_path)).stdout
+        )
+        self.assertEqual(1000, data["count"])
+
+    def test_wrong_text_does_not_duplicate_strength_label(self):
+        self._record_text("deficit", "learn", "forgot")
+        text = run_cli(
+            self.db, "--format", "text", "wrong", "--limit", "5"
+        ).stdout
+
+        self.assertIn("Forget Strength", text)
+        # The bar line must NOT contain a stray inner "strength" label.
+        bar_lines = [line for line in text.splitlines() if "Forget Strength" in line]
+        self.assertTrue(bar_lines)
+        for line in bar_lines:
+            tail = line.split("Forget Strength", 1)[1]
+            self.assertNotIn("strength", tail.lower())
+        # English gloss + cleaned Chinese must show.
+        self.assertIn("     EN: ", text)
+        self.assertIn("     ZH: ", text)
+
+    def test_word_card_includes_difficulty_and_phonetic_delimiters(self):
+        text = run_cli(
+            self.db, "--format", "text", "stats", "--word", "deficit"
+        ).stdout
+
+        self.assertIn("Difficulty", text)
+        self.assertRegex(text, r"Phonetic\s+/[^/].*/")
+
+    def test_daily_trend_renders_day_labels(self):
+        run_cli(
+            self.db, "record",
+            "--word", "deficit", "--mode", "learn", "--result", "remembered",
+        )
+
+        text = run_cli(self.db, "--format", "text", "daily").stdout
+
+        self.assertIn("7-Day Trend", text)
+        # At least one English weekday abbreviation should appear under the trend.
+        self.assertRegex(text, r"\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b")
+        # Sparkline glyph still present.
+        self.assertRegex(text, r"[▁▂▃▄▅▆▇█]")
+
+    def test_clean_zh_helper_strips_pos_prefix_and_dedupes(self):
+        # Import the helper from the script under test.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("vocab_mod", str(SCRIPT))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        self.assertEqual("廉价的", module._clean_zh("a. 廉价的"))
+        self.assertEqual(
+            "预算; 编预算; 编入预算, 安排; 廉价的",
+            module._clean_zh("预算; 编预算; 编入预算, 安排; a. 廉价的"),
+        )
+        # Identical segments collapse, distinct ones survive.
+        self.assertEqual(
+            "丢弃, 抛弃; 垫牌; 垫牌, 抛弃",
+            module._clean_zh("丢弃, 抛弃; 垫牌; 垫牌; 垫牌, 抛弃"),
+        )
+        self.assertEqual("", module._clean_zh(""))
+        self.assertEqual("", module._clean_zh(None))
+
+    def test_format_phonetic_wraps_and_normalizes(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("vocab_mod", str(SCRIPT))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        self.assertEqual("/ˈdefɪsɪt/", module._format_phonetic("ˈdefɪsɪt"))
+        self.assertEqual("/'defisit/", module._format_phonetic("/'defisit/"))
+        self.assertEqual("/'defisit/", module._format_phonetic("['defisit]"))
+        self.assertEqual("N/A", module._format_phonetic(""))
+        self.assertEqual("N/A", module._format_phonetic(None))
+
+    def test_forgot_in_review_makes_word_immediately_due_again(self):
+        run_cli(
+            self.db, "record",
+            "--word", "deficit", "--mode", "learn", "--result", "remembered",
+        )
+        run_cli(
+            self.db, "record",
+            "--word", "deficit", "--mode", "review", "--result", "forgot",
+        )
+
+        stats = json.loads(run_cli(self.db, "stats", "--word", "deficit").stdout)
+        self.assertEqual(0, stats["word"]["interval_days"])
+
+        # The word must reappear at the head of the next review batch.
+        selection = json.loads(
+            run_cli(self.db, "select", "--mode", "review", "--limit", "5").stdout
+        )
+        words = [w["word"] for w in selection["words"]]
+        self.assertIn("deficit", words)
+
+    def test_forgot_in_learn_drops_word_into_review_queue_today(self):
+        selected = json.loads(
+            run_cli(self.db, "select", "--mode", "learn", "--limit", "1").stdout
+        )
+        word = selected["words"][0]["word"]
+        run_cli(
+            self.db, "record",
+            "--word", word, "--mode", "learn", "--result", "forgot",
+        )
+
+        stats = json.loads(run_cli(self.db, "stats", "--word", word).stdout)
+        self.assertEqual(0, stats["word"]["interval_days"])
+        self.assertEqual("learning", stats["word"]["status"])
+
+    def test_select_review_includes_days_overdue(self):
+        run_cli(
+            self.db, "record",
+            "--word", "deficit", "--mode", "learn", "--result", "remembered",
+        )
+
+        # Push deficit's due date 3 days into the past.
+        conn = sqlite3.connect(self.db)
+        try:
+            from datetime import datetime, timedelta, timezone
+            past = datetime.now(timezone(timedelta(hours=8))) - timedelta(days=3)
+            conn.execute(
+                "UPDATE progress SET next_review_at = ? WHERE word = 'deficit'",
+                (past.isoformat(timespec="seconds"),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        data = json.loads(
+            run_cli(self.db, "select", "--mode", "review", "--limit", "10").stdout
+        )
+        entry = next(w for w in data["words"] if w["word"] == "deficit")
+        self.assertGreaterEqual(entry["days_overdue"], 3)
+
+        text = run_cli(
+            self.db, "--format", "text", "select", "--mode", "review", "--limit", "10"
+        ).stdout
+        self.assertRegex(text, r"\(\d+ days? overdue\)|\(due today\)")
+
+    def test_stats_overall_exposes_learned_and_mastered_pct(self):
+        run_cli(
+            self.db, "record",
+            "--word", "deficit", "--mode", "learn", "--result", "remembered",
+        )
+
+        data = json.loads(run_cli(self.db, "stats").stdout)
+        self.assertEqual(1000, data["total_words"])
+        self.assertEqual(1, data["learned_words"])
+        self.assertEqual(0, data["mastered_words"])
+        self.assertAlmostEqual(0.001, data["learned_pct"], places=4)
+        self.assertEqual(0.0, data["mastered_pct"])
+
 
 if __name__ == "__main__":
     unittest.main()
